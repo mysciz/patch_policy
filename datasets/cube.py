@@ -66,8 +66,8 @@ class CubeDataset(TrajectoryDataset):
                 str(vid_dir / f"episode_{idx:05d}.pth"), weights_only=False
             )
             obs = obs[frames]
-        obs = einops.rearrange(obs, "T H W C -> T 1 C H W") / 255.0  # T V C H W, 1 view
-        obs = torch.from_numpy(obs).float()
+        obs = einops.rearrange(obs, "T H W C -> T 1 C H W")  # T V C H W, 1 view
+        obs = torch.as_tensor(obs).float() / 255.0
         act = self.actions[idx, frames]
         mask = torch.ones(len(act)).bool()
         dummy_goal = torch.ones([obs.shape[0], 1, 1, 1]) # dummy goal, T V P E

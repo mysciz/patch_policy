@@ -171,28 +171,36 @@ class TrajectorySlicerDataset(Dataset):
 
     def __getitem__(self, idx):
         i, start, end = self.slices[idx]
-        obs, act, *others = self.dataset[i]
+        # Fetch only the window, not the whole episode. dataset[i] materializes
+        # T×256×384 (then fp16→fp32), which is ~400× more copies than the
+        # 2-frame obs + action chunk actually used.
+        T = self.dataset.get_seq_length(i)
+        act_end = end - 1 + self.action_window
+        fetch_end = min(T, max(end, act_end))
+        obs, act, *others = self.dataset.get_frames(i, slice(start, fetch_end))
+        rel_end = min(end, fetch_end) - start
+        rel_act_end = min(act_end, fetch_end) - start
         if end - start < self.window:
             obs_win = utils.inference.repeat_start_to_length(
-                obs[start:end], self.window, dim=0
+                obs[:rel_end], self.window, dim=0
             )
             act = utils.inference.repeat_start_to_length(
                 # -1 due to overlap for 1 step between obs and act
-                act[start : end - 1 + self.action_window],
+                act[:rel_act_end],
                 self.window + self.action_window - 1,
                 dim=0,
             )
             repeated_others = [
                 utils.inference.repeat_start_to_length(
-                    other[start:end], self.window, dim=0
+                    other[:rel_end], self.window, dim=0
                 )
                 for other in others
             ]
         else:
-            obs_win = obs[start:end]
+            obs_win = obs[:rel_end]
             # -1 due to overlap for 1 step between obs and act
-            act = act[start : end - 1 + self.action_window]
-            repeated_others = [other[start:end] for other in others]
+            act = act[:rel_act_end]
+            repeated_others = [other[:rel_end] for other in others]
 
         if self.vqbet_get_future_action_chunk:
             expected_len = self.action_window
@@ -230,17 +238,13 @@ class TrajectoryEmbeddingDataset(TrajectoryDataset):
             obs_only=False,
             device=device,
             embed_goal=embed_goal,
+            embed_dtype=torch.float16,
         )
         assert len(self.data) == len(dataset)
 
         self.seq_lengths = [len(x[0]) for x in self.data]
-        self.on_device_data = []
-        n_tensors = len(self.data[0])
-        for i in range(n_tensors):
-            self.on_device_data.append(
-                pad_sequence([x[i] for x in self.data], batch_first=True).to(device)
-            )
-        self.data = self.on_device_data
+        # Embeddings are already fp16 from encode; just tuple them. Actions stay fp32.
+        self.data = [tuple(x.contiguous() for x in item) for item in self.data]
 
     def get_seq_length(self, idx):
         return self.seq_lengths[idx]
@@ -249,10 +253,15 @@ class TrajectoryEmbeddingDataset(TrajectoryDataset):
         return torch.cat([x[1] for x in self.data], dim=0)
 
     def get_frames(self, idx, frames):
-        return [x[idx, frames] for x in self.data]
+        out = [x[frames] for x in self.data[idx]]
+        if out and out[0].dtype == torch.float16:
+            out[0] = out[0].float()
+        if len(out) > 2 and out[-1].dtype == torch.float16:
+            out[-1] = out[-1].float()
+        return out
 
     def __getitem__(self, idx):
-        return self.get_frames(idx, range(self.get_seq_length(idx)))
+        return self.get_frames(idx, slice(0, self.get_seq_length(idx)))
 
     def __len__(self):
         return len(self.seq_lengths)

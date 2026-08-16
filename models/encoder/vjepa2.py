@@ -50,9 +50,24 @@ class VJEPA2Encoder(nn.Module):
             prod_prefix *= d
 
         x = x.reshape(prod_prefix, c, h, w)
-        inputs = self.processor(x, return_tensors="pt", do_rescale=False)["pixel_values_videos"]
-        T = 2 
-        video_batch = einops.rearrange(inputs, "t b c h w -> b t c h w").repeat(1, T, 1, 1, 1)
+        device = next(self.base_model.parameters()).device
+        target_dtype = next(self.base_model.parameters()).dtype
+        # Processor runs on CPU; move the video batch onto the encoder device.
+        inputs = self.processor(x.detach().float().cpu(), return_tensors="pt", do_rescale=False)[
+            "pixel_values_videos"
+        ]
+        if inputs.ndim != 5:
+            raise ValueError(
+                f"unexpected pixel_values_videos ndim={inputs.ndim} shape={tuple(inputs.shape)}"
+            )
+        # Newer processors emit (B, T, C, H, W); the original code assumed (T, B, C, H, W).
+        if inputs.shape[0] == prod_prefix:
+            video_batch = inputs
+        else:
+            video_batch = einops.rearrange(inputs, "t b c h w -> b t c h w")
+        if video_batch.shape[1] == 1:
+            video_batch = video_batch.repeat(1, 2, 1, 1, 1)
+        video_batch = video_batch.to(device=device, dtype=target_dtype)
         outputs = self.base_model.get_vision_features(video_batch)
         emb = outputs.reshape(*prefix_shape, *outputs.shape[1:])
 

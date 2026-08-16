@@ -694,6 +694,7 @@ class DiffusionPolicy(nn.Module):
         weight_decay: float = 0.0,
         use_transform=None,
         n_patches=1,
+        compress_n_patches=None,
     ):
         super().__init__()
         self.obs_dim = obs_dim
@@ -715,6 +716,28 @@ class DiffusionPolicy(nn.Module):
             self.cond_method = "unconditional"
         else:
             self.cond_method = "stack"
+
+        # Optional spatial compressor on frozen patch tokens (paper §3.7).
+        # Encoder still emits a square grid (e.g. 16x16=256); a stride-k conv
+        # maps it to another square (64→8x8, 16→4x4, 4→2x2).
+        self.compress_n_patches = compress_n_patches
+        self.patch_compressor = None
+        transformer_n_patches = n_patches
+        if compress_n_patches is not None:
+            in_side = int(n_patches ** 0.5)
+            out_side = int(compress_n_patches ** 0.5)
+            if out_side * out_side != compress_n_patches or in_side * in_side != n_patches:
+                raise ValueError(
+                    f"compress_n_patches={compress_n_patches} and n_patches={n_patches} "
+                    "must both be perfect squares"
+                )
+            if in_side % out_side != 0:
+                raise ValueError(
+                    f"cannot map {in_side}x{in_side} -> {out_side}x{out_side} with integer stride"
+                )
+            k = in_side // out_side
+            self.patch_compressor = nn.Conv2d(self.obs_dim, self.obs_dim, kernel_size=k, stride=k)
+            transformer_n_patches = compress_n_patches
         # create network object
         ######################## jay cnn #########################
         # self.noise_pred_net = ConditionalUnet1D(
@@ -737,7 +760,7 @@ class DiffusionPolicy(nn.Module):
             time_as_cond=True,
             obs_as_cond=True,
             n_cond_layers=0,
-            n_patches=n_patches * views,
+            n_patches=transformer_n_patches * views,
         ).cuda()
         #############################################################
         # for this demo, we use DDPMScheduler with 100 diffusion iterations
@@ -762,6 +785,17 @@ class DiffusionPolicy(nn.Module):
             update_after_step=0,
         )
 
+    def _maybe_compress_patches(self, obs_seq: torch.Tensor) -> torch.Tensor:
+        """B T P D with P=H*W. If enabled, square-grid conv downsample."""
+        if self.patch_compressor is None:
+            return obs_seq
+        B, T, P, D = obs_seq.shape
+        side = int(P ** 0.5)
+        if side * side != P:
+            raise ValueError(f"patch count {P} is not a square grid")
+        x = einops.rearrange(obs_seq, "b t (h w) d -> (b t) d h w", h=side, w=side)
+        x = self.patch_compressor(x)
+        return einops.rearrange(x, "(b t) d h w -> b t (h w) d", b=B, t=T)
 
     def forward(
         self,
@@ -799,6 +833,8 @@ class DiffusionPolicy(nn.Module):
             missing_time = self.obs_horizon - T_obs
             pad_tokens = obs_seq[:, 0:1].repeat(1, missing_time, 1, 1)
             obs_seq = torch.cat([pad_tokens, obs_seq], dim=1)
+
+        obs_seq = self._maybe_compress_patches(obs_seq)
 
         # handle goal stacking here
         if self.cond_method == "unconditional":
@@ -860,6 +896,8 @@ class DiffusionPolicy(nn.Module):
             pad_tokens = obs_seq[:, 0:1].repeat(1, missing_time, 1, 1)
             obs_seq = torch.cat([pad_tokens, obs_seq], dim=1)
 
+        obs_seq = self._maybe_compress_patches(obs_seq)
+
         # handle goal stacking here
         if self.cond_method == "unconditional":
             cond = obs_seq
@@ -897,7 +935,8 @@ class DiffusionPolicy(nn.Module):
 
     def configure_optimizers(self, weight_decay, learning_rate, betas):
         optimizer = torch.optim.AdamW(
-            params=self.noise_pred_net.parameters(),
+            params=list(self.noise_pred_net.parameters())
+            + (list(self.patch_compressor.parameters()) if self.patch_compressor is not None else []),
             lr=self.lr,
             weight_decay=self.weight_decay,
         )

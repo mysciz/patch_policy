@@ -1,6 +1,8 @@
 import einops
+import gc
 import os
 import random
+import warnings
 from collections import deque
 from pathlib import Path
 
@@ -13,6 +15,7 @@ from omegaconf import OmegaConf
 import wandb
 from utils.video import VideoRecorder
 import pickle
+import csv
 from datasets.core import (
     TrajectoryEmbeddingDataset,
     TrajectorySlicerDataset,
@@ -29,6 +32,8 @@ from hydra.types import RunMode
 import torch.distributed as dist
 
 from resources_test import format_params, count_parameters
+
+warnings.filterwarnings("ignore")
 
 OmegaConf.register_new_resolver("eval", eval, replace=True)
 
@@ -117,8 +122,11 @@ def main(cfg):
             timeout=timedelta(hours=2),  # Extended timeout for eval variance
         )
     dist_kwargs = DistributedDataParallelKwargs(find_unused_parameters=True)
+    mixed_precision = str(cfg.get("mixed_precision", "no") or "no")
     accelerator = Accelerator(
-        log_with="wandb", kwargs_handlers=[process_group_kwargs, dist_kwargs]
+        mixed_precision=mixed_precision,
+        log_with="wandb",
+        kwargs_handlers=[process_group_kwargs, dist_kwargs],
     )
     logger.info(f"Mixed precision: {accelerator.mixed_precision}")
     logger.info(
@@ -287,6 +295,8 @@ def main(cfg):
         test_data = TrajectoryEmbeddingDataset(
             encoder, test_data, device='cpu', embed_goal=use_libero_goal
         )
+        del dataset
+        gc.collect()
     traj_slicer_kwargs = {
         "window": cfg.data.window_size,
         "action_window": cfg.data.action_window_size,
@@ -316,7 +326,14 @@ def main(cfg):
     test_loader = accelerator.prepare(test_loader)
 
     env_fn = lambda: hydra.utils.instantiate(cfg.env.gym)
-    env = SubprocVectorEnv([env_fn for _ in range(cfg.num_envs)])
+    env = None
+
+    def get_env():
+        # Spawn sim workers only when rolling out. Mid-train they just sit on RAM.
+        nonlocal env
+        if env is None:
+            env = SubprocVectorEnv([env_fn for _ in range(cfg.num_envs)])
+        return env
     if "use_libero_goal" in cfg.data:
         with torch.no_grad():
             # calculate goal embeddings for each task
@@ -352,6 +369,7 @@ def main(cfg):
             return einops.rearrange(enc(obs), "N V P E -> N (V P) E")
         assert num_evals % cfg.num_envs == 0, "num_evals must be multiple of num_envs"
 
+        env = get_env()
         avg_reward = 0
         action_list = []
         completion_id_list = []
@@ -362,7 +380,7 @@ def main(cfg):
         for goal_idx in range(num_batches):
             action_list = []
             if videorecorder is not None:
-                videorecorder.init(enabled=True)
+                videorecorder.init(enabled=bool(cfg.get("save_eval_video", False)))
             obs_stack = deque(maxlen=cfg.eval_window_size)
             this_obs = env.reset(goal_idx=goal_idx)  # N V C H W
             print(f"Eval on goal {goal_idx}/{num_batches}, {cfg.num_envs} episodes")
@@ -467,6 +485,11 @@ def main(cfg):
     best_eval_metric = (
         resume_best_eval_metric if resume_best_eval_metric is not None else float("-inf")
     )
+    last_test_loss = None
+    losses_csv = save_path / "losses.csv"
+    if accelerator.is_main_process and not losses_csv.exists():
+        with open(losses_csv, "w", newline="") as f:
+            csv.writer(f).writerow(["epoch", "train_loss", "test_loss"])
 
     for epoch in tqdm.trange(start_epoch, cfg.epochs):
         accelerator.wait_for_everyone()
@@ -559,6 +582,7 @@ def main(cfg):
                         action_diff_mean_res2 += loss_dict["action_diff_mean_res2"]
                         action_diff_max += loss_dict["action_diff_max"]
             print(f"Test loss: {total_loss / len(test_loader)}")
+            last_test_loss = total_loss / len(test_loader)
             if accelerator.is_main_process and not use_diffusion:
                 wandb.log({"eval/epoch_wise_action_diff": action_diff, "epoch": epoch})
                 wandb.log({"eval/epoch_wise_action_diff_tot": action_diff_tot, "epoch": epoch})
@@ -590,7 +614,7 @@ def main(cfg):
                 else:
                     cbet_model.ema_step()
 
-            if accelerator.is_main_process:
+            if accelerator.is_main_process and os.environ.get("WANDB_MODE") != "disabled":
                 wandb.log({**{"train/{}".format(x): y for (x, y) in loss_dict.items()}, "epoch": epoch})
 
         if hasattr(cbet_model, "module"):
@@ -599,14 +623,21 @@ def main(cfg):
         else:
             if hasattr(cbet_model, "finish_epoch"):
                 cbet_model.finish_epoch()
-        print(f"Train loss: {train_loss / len(train_loader)}")
+        train_l = train_loss / len(train_loader)
+        print(f"Train loss: {train_l}")
+        if accelerator.is_main_process:
+            test_l = last_test_loss if epoch % cfg.eval_freq == 0 else ""
+            with open(losses_csv, "a", newline="") as f:
+                csv.writer(f).writerow([epoch, train_l, test_l])
 
         # Save a resume snapshot every epoch (preemptable support). This is
         # independent of the best-eval-gated model_{epoch}.pt above: the
         # snapshot always captures the latest training state so a preempted
         # job can be requeued and continue from the next epoch.
         accelerator.wait_for_everyone()
-        if accelerator.is_main_process:
+        if accelerator.is_main_process and (
+            (epoch + 1) % 10 == 0 or epoch + 1 == cfg.epochs
+        ):
             save_snapshot(save_path, cbet_model, optimizer, accelerator, epoch,
                           wandb_run_id, metrics_history, reward_history,
                           best_eval_metric)
@@ -640,8 +671,30 @@ def main(cfg):
             f"{metric_max} max": max(max_coverage),
             f"{metric_max} min": min(max_coverage),
         }
+        print(
+            f"Final {metric_final} mean: {metrics[f'{metric_final} mean']:.4f}  "
+            f"max: {metrics[f'{metric_final} max']:.4f}  "
+            f"min: {metrics[f'{metric_final} min']:.4f}"
+        )
+        print(
+            f"Final {metric_max} mean: {metrics[f'{metric_max} mean']:.4f}  "
+            f"max: {metrics[f'{metric_max} max']:.4f}  "
+            f"min: {metrics[f'{metric_max} min']:.4f}"
+        )
         if accelerator.is_main_process:
             wandb.log({**metrics, "epoch": cfg.epochs})
+            import json
+            with open(save_path / "eval_final.json", "w") as f:
+                json.dump(
+                    {
+                        "n": len(final_coverage),
+                        "metrics": metrics,
+                        "final_coverage": list(map(float, final_coverage)),
+                        "max_coverage": list(map(float, max_coverage)),
+                    },
+                    f,
+                    indent=2,
+                )
         metrics_history.append(metrics)
 
     with open("{}/completion_idx_final.json".format(save_path), "wb") as fp:

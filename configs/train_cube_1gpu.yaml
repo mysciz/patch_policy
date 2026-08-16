@@ -8,9 +8,12 @@ defaults:
 batch_size: 64
 epochs: 200 
 eval_freq: 5
-eval_on_env_freq: 5
+eval_on_env_freq: 99999
 precompute_embeddings: true
 num_workers: 0
 window_size: 2
 goal_window_size: 2
 eval_window_size: 2
+mixed_precision: bf16
+dataset:
+  prefetch: false
